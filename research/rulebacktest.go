@@ -148,6 +148,17 @@ func RunRuleBacktest(bcfg RuleBacktestConfig) (*RuleBacktestReport, error) {
 	evalStart := end.Add(-time.Duration(bcfg.Days) * 24 * time.Hour)
 	fetchStart := evalStart.Add(-time.Duration(bcfg.Lookback*tfMin) * time.Minute)
 
+	// Fetch secondary timeframe series referenced by the preset (e.g. a 4h trend
+	// filter in rule conditions). Without this, operands on other timeframes
+	// resolve as missing and those conditions never pass.
+	var extraTFs []string
+	for _, sel := range cfg.Indicators.Klines.SelectedTimeframes {
+		sel = strings.TrimSpace(sel)
+		if sel != "" && sel != tf {
+			extraTFs = append(extraTFs, sel)
+		}
+	}
+
 	var allTrades []RuleTrade
 	var minTime, maxTime time.Time
 
@@ -166,11 +177,35 @@ func RunRuleBacktest(bcfg RuleBacktestConfig) (*RuleBacktestReport, error) {
 			continue
 		}
 
+		secondary := map[string][]market.Kline{}
+		for _, etf := range extraTFs {
+			etfMin := parseTFMinutes(etf)
+			if etfMin <= 0 {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s: unsupported secondary timeframe %q", sym, etf))
+				continue
+			}
+			etfFetchStart := evalStart.Add(-time.Duration(bcfg.Lookback*etfMin) * time.Minute)
+			bars, err := market.GetKlinesRange(sym, etf, etfFetchStart, end)
+			if err != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s %s: fetch klines failed: %v", sym, etf, err))
+				continue
+			}
+			secondary[etf] = bars
+		}
+
 		startI := bcfg.Lookback
 		if idx := lastIdxAtOrBefore(primary, evalStart.UnixMilli()); idx+1 > startI {
 			startI = idx + 1
 		}
 		lastEval := len(primary) - 1
+
+		// Cursor per secondary timeframe: index of the last bar whose CloseTime
+		// is at or before the current primary bar's open time (closed bars only,
+		// no look-ahead).
+		secCursor := map[string]int{}
+		for etf, bars := range secondary {
+			secCursor[etf] = lastIdxAtOrBefore(bars, primary[startI].OpenTime)
+		}
 
 		var trades []RuleTrade
 		busyUntil := -1
@@ -180,12 +215,27 @@ func RunRuleBacktest(bcfg RuleBacktestConfig) (*RuleBacktestReport, error) {
 			}
 			window := primary[i+1-bcfg.Lookback : i+1]
 			asOf := time.UnixMilli(primary[i].OpenTime).UTC()
+			tfData := map[string]*market.TimeframeSeriesData{
+				tf: {Timeframe: tf, ComputeBars: append([]market.Kline(nil), window...)},
+			}
+			for etf, bars := range secondary {
+				j := secCursor[etf]
+				for j+1 < len(bars) && bars[j+1].CloseTime <= primary[i].OpenTime {
+					j++
+				}
+				secCursor[etf] = j
+				if j+1 < bcfg.Lookback {
+					continue // not enough secondary history yet
+				}
+				tfData[etf] = &market.TimeframeSeriesData{
+					Timeframe:   etf,
+					ComputeBars: append([]market.Kline(nil), bars[j+1-bcfg.Lookback:j+1]...),
+				}
+			}
 			data := &market.Data{
-				Symbol:       sym,
-				CurrentPrice: primary[i].Close,
-				TimeframeData: map[string]*market.TimeframeSeriesData{
-					tf: {Timeframe: tf, ComputeBars: append([]market.Kline(nil), window...)},
-				},
+				Symbol:        sym,
+				CurrentPrice:  primary[i].Close,
+				TimeframeData: tfData,
 			}
 			snap, err := market.BuildFactorSnapshotFromDataWithRequests(data, asOf, indReq, structReq)
 			if err != nil || snap == nil {
@@ -482,7 +532,19 @@ func BuildPlaybookConfig(name, tf string, stopPct, takePct float64) (*store.Stra
 	}
 
 	mk := func(rules []store.CompiledStrategyRule) *store.StrategyConfig {
-		return &store.StrategyConfig{StrategyMode: "rule", Indicators: indicators, CompiledRules: rules}
+		return &store.StrategyConfig{
+			StrategyMode:   "rule",
+			Indicators:     indicators,
+			CompiledRules:  rules,
+			// Protective levels are anchored on market structure; without it the
+			// engine rejects every signal and the backtest silently produces zero
+			// trades. Zero values are filled with defaults by NormalizeForExecution.
+			Structure: store.StructureFactorConfig{
+				EnableMarketStructure:   true,
+				EnableFibonacci:         true,
+				EnableSupportResistance: true,
+			},
+		}
 	}
 	trendExec := execFor(stopPct, takePct)
 	// Mean-reversion targets are smaller and symmetric (price snaps back to the
@@ -503,6 +565,19 @@ func BuildPlaybookConfig(name, tf string, stopPct, takePct float64) (*store.Stra
 			{ID: "trend_short", Action: "open_short", Enabled: true, Timeframe: tf, Conditions: trendShort(true), Execution: trendExec},
 		})
 		return cfg, "Regime-gated trend-follow: same as trend_ema_rsi PLUS ADX(14)>25 (stand aside in chop)", false, nil
+
+	case "trend_4h":
+		// Trend-follow + ADX>25 gate + higher-timeframe direction filter:
+		// longs only when 4h EMA20>EMA50, shorts only when 4h EMA20<EMA50.
+		// Blocks counter-trend entries against the prevailing 4h trend.
+		longConds := append(trendLong(true), store.CompiledRuleCondition{Left: indOp("ema", 20, "4h"), Operator: ">", Right: indOp("ema", 50, "4h")})
+		shortConds := append(trendShort(true), store.CompiledRuleCondition{Left: indOp("ema", 20, "4h"), Operator: "<", Right: indOp("ema", 50, "4h")})
+		cfg := mk([]store.CompiledStrategyRule{
+			{ID: "trend_long", Action: "open_long", Enabled: true, Timeframe: tf, Conditions: longConds, Execution: trendExec},
+			{ID: "trend_short", Action: "open_short", Enabled: true, Timeframe: tf, Conditions: shortConds, Execution: trendExec},
+		})
+		cfg.Indicators.Klines.SelectedTimeframes = []string{tf, "4h"}
+		return cfg, "Trend-follow + ADX>25 + 4h trend filter (long only if 4h EMA20>EMA50, short only if <)", false, nil
 
 	case "range_fade":
 		cfg := mk([]store.CompiledStrategyRule{

@@ -113,7 +113,7 @@ func runRule(args []string) {
 	symbols := fs.String("symbols", "BTCUSDT,ETHUSDT", "comma-separated symbols")
 	tf := fs.String("tf", "15m", "timeframe")
 	days := fs.Int("days", 90, "days of history")
-	rule := fs.String("name", "regime_grid", "preset: trend_ema_rsi|trend_adx|range_fade|regime_playbook|regime_grid")
+	rule := fs.String("name", "regime_grid", "preset: trend_ema_rsi|trend_adx|trend_4h|range_fade|regime_playbook|regime_grid")
 	sl := fs.Float64("sl", 2, "trend stop-loss percent (fade rules carry their own)")
 	tp := fs.Float64("tp", 4, "trend take-profit percent (fade rules carry their own)")
 	maxHold := fs.Int("maxhold", 96, "max bars to hold before time-stop")
@@ -150,7 +150,7 @@ func runLearn(args []string) {
 	fs := flag.NewFlagSet("learn", flag.ExitOnError)
 	symbols := fs.String("symbols", "BTCUSDT,ETHUSDT", "comma-separated symbols")
 	tf := fs.String("tf", "15m", "timeframe")
-	rule := fs.String("name", "regime_grid", "preset: trend_ema_rsi|trend_adx|range_fade|regime_playbook|regime_grid")
+	rule := fs.String("name", "regime_grid", "preset: trend_ema_rsi|trend_adx|trend_4h|range_fade|regime_playbook|regime_grid")
 	windows := fs.Int("windows", 3, "number of adjacent walk-forward windows (recent first)")
 	windowDays := fs.Int("windowdays", 60, "days per window")
 	minTrades := fs.Int("mintrades", 20, "min trades for a window to count as effective")
@@ -191,7 +191,7 @@ func runLearn(args []string) {
 // It mutates nothing — it just emits the exact config the backtest validated.
 func runExport(args []string) {
 	fs := flag.NewFlagSet("export", flag.ExitOnError)
-	name := fs.String("name", "regime_grid", "preset: trend_ema_rsi|trend_adx|range_fade|regime_playbook|regime_grid")
+	name := fs.String("name", "regime_grid", "preset: trend_ema_rsi|trend_adx|trend_4h|range_fade|regime_playbook|regime_grid")
 	tf := fs.String("tf", "15m", "timeframe")
 	sl := fs.Float64("sl", 2, "trend stop-loss percent")
 	tp := fs.Float64("tp", 4, "trend take-profit percent")
